@@ -42,11 +42,13 @@ Paste a drama URL, fetch episodes, select episodes, choose a subtitle language a
 List episodes:
 
 ```powershell
+go run ./cmd/downloader list --url https://kissasia.be/drama/blossom-in-darkness
 ```
 
 Download selected episodes:
 
 ```powershell
+go run ./cmd/downloader download `
   --url https://kissasia.be/drama/blossom-in-darkness `
   --episodes 1,3 `
   --subtitle en `
@@ -57,6 +59,7 @@ Download selected episodes:
 Download all available episodes:
 
 ```powershell
+go run ./cmd/downloader download `
   --url https://kissasia.be/drama/guardians-of-the-dafeng/ `
   --all `
   --subtitle en `
