@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,21 +14,27 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type Client struct {
 	HTTP        *http.Client
 	Connections int
+	Progress    func(done, total int64)
+	Context     context.Context
 }
 
 type DramaPage struct {
 	BaseURL string
 	Slug    string
+	Referer string
 }
 
 type Drama struct {
-	Title    string    `json:"title"`
-	Episodes []Episode `json:"episodes"`
+	Title       string    `json:"title"`
+	Description string    `json:"description"`
+	Thumbnail   string    `json:"thumbnail"`
+	Episodes    []Episode `json:"episodes"`
 }
 
 type Episode struct {
@@ -60,7 +67,7 @@ func ParseDramaURL(raw string) (DramaPage, error) {
 	if len(parts) != 2 || parts[0] != "drama" || parts[1] == "" {
 		return DramaPage{}, errors.New("URL must look like https://domain.example/drama/title-slug")
 	}
-	return DramaPage{BaseURL: u.Scheme + "://" + u.Host, Slug: parts[1]}, nil
+	return DramaPage{BaseURL: u.Scheme + "://" + u.Host, Slug: parts[1], Referer: strings.TrimSpace(raw)}, nil
 }
 
 func (c Client) client() *http.Client {
@@ -70,11 +77,19 @@ func (c Client) client() *http.Client {
 	return http.DefaultClient
 }
 
+func (c Client) context() context.Context {
+	if c.Context != nil {
+		return c.Context
+	}
+	return context.Background()
+}
+
 func (c Client) getJSON(endpoint string, target any) error {
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
+	req = req.WithContext(c.context())
 	req.Header.Set("User-Agent", "downpour/0.1")
 	resp, err := c.client().Do(req)
 	if err != nil {
@@ -143,7 +158,7 @@ func (c Client) DownloadEpisode(page DramaPage, episode Episode, subtitle, root 
 		return err
 	}
 	prefix := filepath.Join(root, fmt.Sprintf("S01E%02d", episode.Number))
-	if err := downloadFile(c.client(), resolved.Episode.VideoURL, prefix+".mp4", c.connections()); err != nil {
+	if err := downloadFile(c.client(), resolved.Episode.VideoURL, prefix+".mp4", c.connections(), page.Referer, c.Progress, c.context()); err != nil {
 		return err
 	}
 	subtitleURL := resolved.Episode.MainSubURL
@@ -156,7 +171,7 @@ func (c Client) DownloadEpisode(page DramaPage, episode Episode, subtitle, root 
 	if subtitleURL == "" {
 		return nil
 	}
-	return downloadFile(c.client(), subtitleURL, prefix+"."+subtitle+".vtt", c.connections())
+	return downloadFile(c.client(), subtitleURL, prefix+"."+subtitle+".vtt", c.connections(), page.Referer, c.Progress, c.context())
 }
 
 func (c Client) connections() int {
@@ -166,18 +181,22 @@ func (c Client) connections() int {
 	return c.Connections
 }
 
-func downloadFile(client *http.Client, source, destination string, connections int) error {
+func downloadFile(client *http.Client, source, destination string, connections int, referer string, progress func(done, total int64), ctx context.Context) error {
 	if connections < 2 {
-		return downloadSingle(client, source, destination)
+		return downloadSingle(client, source, destination, referer, progress, ctx)
 	}
-	head, err := client.Head(source)
+	headRequest, err := newMediaRequest(http.MethodHead, source, referer, ctx)
+	if err != nil {
+		return err
+	}
+	head, err := client.Do(headRequest)
 	if err != nil {
 		return err
 	}
 	head.Body.Close()
 	size := head.ContentLength
 	if head.StatusCode < 200 || head.StatusCode >= 300 || size <= 0 || strings.ToLower(head.Header.Get("Accept-Ranges")) != "bytes" {
-		return downloadSingle(client, source, destination)
+		return downloadSingle(client, source, destination, referer, progress, ctx)
 	}
 	file, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
@@ -192,6 +211,7 @@ func downloadFile(client *http.Client, source, destination string, connections i
 	}
 	chunk := (size + int64(connections) - 1) / int64(connections)
 	errs := make(chan error, connections)
+	state := &progressState{total: size, progress: progress}
 	var wait sync.WaitGroup
 	for start := int64(0); start < size; start += chunk {
 		end := start + chunk - 1
@@ -201,7 +221,7 @@ func downloadFile(client *http.Client, source, destination string, connections i
 		wait.Add(1)
 		go func(start, end int64) {
 			defer wait.Done()
-			req, err := http.NewRequest(http.MethodGet, source, nil)
+			req, err := newMediaRequest(http.MethodGet, source, referer, ctx)
 			if err != nil {
 				errs <- err
 				return
@@ -217,7 +237,7 @@ func downloadFile(client *http.Client, source, destination string, connections i
 				errs <- fmt.Errorf("range GET %s: %s", source, resp.Status)
 				return
 			}
-			_, err = io.Copy(io.NewOffsetWriter(file, start), resp.Body)
+			_, err = io.Copy(state.writer(io.NewOffsetWriter(file, start)), resp.Body)
 			if err != nil {
 				errs <- err
 			}
@@ -233,8 +253,12 @@ func downloadFile(client *http.Client, source, destination string, connections i
 	return nil
 }
 
-func downloadSingle(client *http.Client, source, destination string) error {
-	resp, err := client.Get(source)
+func downloadSingle(client *http.Client, source, destination, referer string, progress func(done, total int64), ctx context.Context) error {
+	req, err := newMediaRequest(http.MethodGet, source, referer, ctx)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -247,8 +271,56 @@ func downloadSingle(client *http.Client, source, destination string) error {
 		return err
 	}
 	defer file.Close()
-	_, err = io.Copy(file, resp.Body)
+	_, err = io.Copy(&progressWriter{writer: file, total: resp.ContentLength, progress: progress}, resp.Body)
 	return err
+}
+
+type progressState struct {
+	total    int64
+	done     int64
+	progress func(done, total int64)
+}
+
+func (s *progressState) writer(writer io.Writer) io.Writer {
+	return &progressWriter{writer: writer, state: s}
+}
+
+type progressWriter struct {
+	writer   io.Writer
+	state    *progressState
+	total    int64
+	progress func(done, total int64)
+}
+
+func (w *progressWriter) Write(data []byte) (int, error) {
+	n, err := w.writer.Write(data)
+	if n == 0 {
+		return n, err
+	}
+	if w.state != nil {
+		done := atomic.AddInt64(&w.state.done, int64(n))
+		if w.state.progress != nil {
+			w.state.progress(done, w.state.total)
+		}
+	} else if w.progress != nil {
+		w.progress(int64(n), w.total)
+	}
+	return n, err
+}
+
+func newMediaRequest(method, source, referer string, ctx context.Context) (*http.Request, error) {
+	req, err := http.NewRequest(method, source, nil)
+	if err != nil {
+		return nil, err
+	}
+	if ctx != nil {
+		req = req.WithContext(ctx)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36")
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+	return req, nil
 }
 
 func firstNumber(values map[int]bool) int {

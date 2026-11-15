@@ -2,6 +2,8 @@ package downloader
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,8 +19,42 @@ func TestParseDramaURLUsesAnyHTTPSDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parsed.BaseURL != "https://new-kiss-domain.example" || parsed.Slug != "blossom-in-darkness" {
+	if parsed.BaseURL != "https://new-kiss-domain.example" || parsed.Slug != "blossom-in-darkness" || parsed.Referer == "" {
 		t.Fatalf("unexpected page: %+v", parsed)
+	}
+}
+
+func TestDownloadFileSendsBrowserContextHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.UserAgent() == "" || r.Referer() != "https://kissasia.be/drama/test" {
+			http.Error(w, "missing browser context", http.StatusForbidden)
+			return
+		}
+		w.Write([]byte("video"))
+	}))
+	defer server.Close()
+
+	destination := filepath.Join(t.TempDir(), "video.mp4")
+	if err := downloadFile(server.Client(), server.URL, destination, 1, "https://kissasia.be/drama/test", nil, context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDownloadFileReportsProgress(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("video"))
+	}))
+	defer server.Close()
+
+	var last, total int64
+	destination := filepath.Join(t.TempDir(), "video.mp4")
+	if err := downloadFile(server.Client(), server.URL, destination, 1, "", func(done, size int64) {
+		last, total = done, size
+	}, context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if last != 5 || total != 5 {
+		t.Fatalf("unexpected progress: %d/%d", last, total)
 	}
 }
 
@@ -47,6 +83,17 @@ func TestDramaFolderUsesDramaTitle(t *testing.T) {
 	}
 }
 
+func TestDramaMetadataIncludesDescriptionAndThumbnail(t *testing.T) {
+	var drama Drama
+	err := json.Unmarshal([]byte(`{"title":"Example","description":"A story","thumbnail":"https://img.example/poster.jpg"}`), &drama)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if drama.Description != "A story" || drama.Thumbnail != "https://img.example/poster.jpg" {
+		t.Fatalf("metadata fields missing: %+v", drama)
+	}
+}
+
 func TestDownloadFileUsesMultipleByteRanges(t *testing.T) {
 	payload := []byte(strings.Repeat("0123456789", 100))
 	var ranges int
@@ -69,7 +116,7 @@ func TestDownloadFileUsesMultipleByteRanges(t *testing.T) {
 	defer server.Close()
 
 	destination := filepath.Join(t.TempDir(), "video.mp4")
-	if err := downloadFile(server.Client(), server.URL, destination, 4); err != nil {
+	if err := downloadFile(server.Client(), server.URL, destination, 4, "", nil, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(destination)

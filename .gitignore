@@ -1,5 +1,6 @@
 downloader.exe
 downloader-gui.exe
+downloader-gui-*.exe
 *.test
 *.out
 downloader-gui.exe~

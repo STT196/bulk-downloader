@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +14,7 @@ import (
 	"bulkdownloader/internal/downloader"
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
@@ -28,6 +32,8 @@ type downloadRequest struct {
 
 const defaultDramaURL = ""
 
+const emptyEpisodeMessage = "Enter a drama URL above, then click Fetch episodes."
+
 func (r downloadRequest) validate() error {
 	if len(r.Episodes) == 0 {
 		return errors.New("select at least one episode")
@@ -41,6 +47,10 @@ func (r downloadRequest) validate() error {
 	return nil
 }
 
+func presentationVisible(description, thumbnail string) bool {
+	return description != "" || thumbnail != ""
+}
+
 func runGUI() {
 	a := app.NewWithID("downpour.downloader")
 	w := a.NewWindow("Downpour | Native downloader")
@@ -52,6 +62,8 @@ func runGUI() {
 	var episodes []downloader.Episode
 	checks := map[int]*widget.Check{}
 	var stateMu sync.Mutex
+	var queued []downloader.Episode
+	var cancelQueue context.CancelFunc
 
 	urlEntry := widget.NewEntry()
 	urlEntry.SetText(defaultDramaURL)
@@ -59,15 +71,28 @@ func runGUI() {
 	status := widget.NewLabel("Paste an HTTPS drama URL, then fetch episodes.")
 	title := widget.NewLabelWithStyle("No drama loaded", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	meta := widget.NewLabel("")
+	description := widget.NewLabel("")
+	description.Wrapping = fyne.TextWrapWord
+	poster := container.NewMax(widget.NewLabel("No thumbnail"))
+	poster.Resize(fyne.NewSize(180, 250))
+	description.Hide()
+	poster.Hide()
 	episodeList := container.NewVBox()
+	episodeList.Add(widget.NewLabel(emptyEpisodeMessage))
 	subtitle := widget.NewSelect([]string{"English (en)", "Indonesian (id)", "Malay (ms)", "Spanish (es)", "French (fr)"}, nil)
 	subtitle.SetSelected("English (en)")
 	output := widget.NewEntry()
 	output.SetText(defaultOutput())
 	connections := widget.NewEntry()
 	connections.SetText("4")
-	queue := widget.NewButton("Download selected", nil)
+	progress := widget.NewProgressBar()
+	queue := widget.NewButton("Queue selected", nil)
 	queue.Disable()
+	startQueue := widget.NewButton("Start queue", nil)
+	startQueue.Disable()
+	stopQueue := widget.NewButton("Stop", nil)
+	stopQueue.Disable()
+	var header *fyne.Container
 
 	refreshSelection := func() {
 		selected := 0
@@ -76,7 +101,7 @@ func runGUI() {
 				selected++
 			}
 		}
-		queue.SetText(fmt.Sprintf("Download selected (%d)", selected))
+		queue.SetText(fmt.Sprintf("Queue selected (%d)", selected))
 		if selected == 0 {
 			queue.Disable()
 		} else {
@@ -91,6 +116,8 @@ func runGUI() {
 			return
 		}
 		status.SetText("Fetching episode list...")
+		description.Hide()
+		poster.Hide()
 		go func() {
 			loaded, err := client.FetchDrama(parsed)
 			if err != nil {
@@ -113,9 +140,35 @@ func runGUI() {
 				episodeList.Refresh()
 				title.SetText(loaded.Title)
 				meta.SetText(fmt.Sprintf("%d available episodes", len(loaded.Episodes)))
+				if loaded.Description != "" {
+					description.SetText(loaded.Description)
+					description.Show()
+				} else {
+					description.Hide()
+				}
 				status.SetText(fmt.Sprintf("Loaded %d episodes from %s", len(loaded.Episodes), parsed.BaseURL))
 				refreshSelection()
+				if header != nil {
+					header.Layout.Layout(header.Objects, header.Size())
+					header.Refresh()
+				}
 			})
+			if loaded.Thumbnail != "" {
+				if image, err := fetchThumbnail(loaded.Thumbnail); err == nil {
+					fyne.Do(func() {
+						poster.RemoveAll()
+						thumbnail := canvas.NewImageFromResource(image)
+						thumbnail.FillMode = canvas.ImageFillContain
+						poster.Add(thumbnail)
+						poster.Show()
+						poster.Refresh()
+						if header != nil {
+							header.Layout.Layout(header.Objects, header.Size())
+							header.Refresh()
+						}
+					})
+				}
+			}
 		}()
 	})
 
@@ -141,58 +194,101 @@ func runGUI() {
 
 	queue.OnTapped = func() {
 		stateMu.Lock()
-		selected := make([]downloader.Episode, 0, len(checks))
+		queued = queued[:0]
 		for _, episode := range episodes {
 			if checks[episode.Number].Checked {
-				selected = append(selected, episode)
+				queued = append(queued, episode)
 			}
 		}
+		stateMu.Unlock()
+		if len(queued) == 0 {
+			return
+		}
+		startQueue.SetText(fmt.Sprintf("Start queue (%d)", len(queued)))
+		startQueue.Enable()
+		status.SetText(fmt.Sprintf("Queued %d episode(s)", len(queued)))
+	}
+
+	startQueue.OnTapped = func() {
+		stateMu.Lock()
+		items := append([]downloader.Episode(nil), queued...)
 		loadedPage, loadedDrama := page, drama
 		stateMu.Unlock()
+		if len(items) == 0 {
+			return
+		}
 		workerCount, err := strconv.Atoi(connections.Text)
-		if err != nil {
-			status.SetText("connections must be a number")
+		if err != nil || workerCount < 1 {
+			status.SetText("connections must be a positive number")
 			return
 		}
-		language := subtitle.Selected
-		if len(language) >= 2 {
-			language = language[len(language)-3 : len(language)-1]
-		}
-		request := downloadRequest{Page: loadedPage, Drama: loadedDrama, Episodes: selected, Subtitle: language, Output: output.Text, Connections: workerCount}
-		if err := request.validate(); err != nil {
-			status.SetText(err.Error())
-			return
-		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelQueue = cancel
+		startQueue.Disable()
 		queue.Disable()
+		stopQueue.Enable()
 		go func() {
-			root := downloader.DramaFolder(request.Output, request.Drama.Title)
-			for _, episode := range request.Episodes {
+			client.Context = ctx
+			defer func() {
+				client.Context = nil
+				cancelQueue = nil
+				fyne.Do(func() { stopQueue.Disable(); queue.Enable() })
+			}()
+			root := downloader.DramaFolder(output.Text, loadedDrama.Title)
+			for _, episode := range items {
 				episode := episode
-				fyne.Do(func() { status.SetText(fmt.Sprintf("Downloading episode %02d...", episode.Number)) })
-				client.Connections = request.Connections
-				if err := client.DownloadEpisode(request.Page, episode, request.Subtitle, root); err != nil {
-					fyne.Do(func() { status.SetText(err.Error()); queue.Enable() })
+				fyne.Do(func() { progress.SetValue(0); status.SetText(fmt.Sprintf("Resolving episode %02d...", episode.Number)) })
+				client.Connections = workerCount
+				client.Progress = func(done, total int64) {
+					fyne.Do(func() {
+						value := 0.0
+						if total > 0 {
+							value = float64(done) / float64(total)
+						}
+						progress.SetValue(value)
+						status.SetText(fmt.Sprintf("Downloading episode %02d: %.0f%%", episode.Number, value*100))
+					})
+				}
+				if err := client.DownloadEpisode(loadedPage, episode, selectedLanguage(subtitle.Selected), root); err != nil {
+					fyne.Do(func() {
+						if ctx.Err() != nil {
+							status.SetText("Queue stopped")
+						} else {
+							status.SetText(err.Error())
+						}
+					})
 					return
 				}
 			}
 			fyne.Do(func() {
-				status.SetText(fmt.Sprintf("Downloaded %d episode(s) to %s", len(request.Episodes), root))
-				queue.Enable()
+				progress.SetValue(1)
+				status.SetText(fmt.Sprintf("Downloaded %d episode(s) to %s", len(items), root))
 			})
 		}()
 	}
 
+	stopQueue.OnTapped = func() {
+		if cancelQueue != nil {
+			cancelQueue()
+			status.SetText("Stopping current download...")
+		}
+	}
+
 	urlRow := container.NewBorder(nil, nil, widget.NewLabel("Drama URL"), fetch, urlEntry)
 	tools := container.NewHBox(selectAll, clearAll)
-	left := container.NewBorder(container.NewVBox(title, meta, tools), nil, nil, nil, container.NewVScroll(episodeList))
+	header = container.NewBorder(nil, nil, poster, nil, container.NewVBox(title, meta, description, tools))
+	left := container.NewBorder(header, nil, nil, nil, container.NewVScroll(episodeList))
+	folderControls := container.NewVBox(output, browse)
 	options := container.NewVBox(
 		widget.NewLabelWithStyle("Download options", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		widget.NewLabel("Subtitle language"), subtitle,
-		widget.NewLabel("Download folder"), container.NewBorder(nil, nil, nil, browse, output),
+		widget.NewLabel("Download folder"), folderControls,
 		widget.NewLabel("Connections per file"), connections,
-		layout.NewSpacer(), queue,
+		layout.NewSpacer(), container.NewHBox(queue, startQueue, stopQueue),
 	)
-	content := container.NewBorder(urlRow, container.NewVBox(status), nil, nil, container.NewHSplit(left, options))
+	progress.Resize(fyne.NewSize(260, progress.MinSize().Height))
+	statusBar := container.NewBorder(nil, nil, status, progress, nil)
+	content := container.NewBorder(urlRow, statusBar, nil, nil, container.NewHSplit(left, options))
 	w.SetContent(content)
 	w.ShowAndRun()
 }
@@ -203,4 +299,27 @@ func defaultOutput() string {
 		return "."
 	}
 	return filepath.Join(home, "Downloads", "Dramas")
+}
+
+func selectedLanguage(value string) string {
+	if len(value) >= 2 {
+		return value[len(value)-3 : len(value)-1]
+	}
+	return value
+}
+
+func fetchThumbnail(source string) (fyne.Resource, error) {
+	response, err := http.Get(source)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("thumbnail request: %s", response.Status)
+	}
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, err
+	}
+	return fyne.NewStaticResource("thumbnail", data), nil
 }

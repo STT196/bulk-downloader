@@ -24,3 +24,18 @@ func TestGUIStartsWithoutExampleURL(t *testing.T) {
 		t.Fatalf("unexpected hardcoded URL: %q", defaultDramaURL)
 	}
 }
+
+func TestEmptyPresentationIsHidden(t *testing.T) {
+	if presentationVisible("", "") {
+		t.Fatal("empty presentation should be hidden")
+	}
+	if !presentationVisible("Synopsis", "") || !presentationVisible("", "poster.jpg") {
+		t.Fatal("non-empty presentation should be visible")
+	}
+}
+
+func TestEmptyEpisodeMessageIsActionable(t *testing.T) {
+	if emptyEpisodeMessage == "" {
+		t.Fatal("empty episode state needs an instruction")
+	}
+}
