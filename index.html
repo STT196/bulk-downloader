@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Downpour | Drama downloader</title>
+  <style>
+    :root { --ink:#16211f; --muted:#70817a; --paper:#f4f1e8; --card:#fffdf7; --line:#d9ded5; --mint:#b7e4ca; --orange:#ff774d; --dark:#20332e; }
+    * { box-sizing:border-box; }
+    body { margin:0; color:var(--ink); background:var(--paper); font:15px/1.5 Arial,sans-serif; }
+    .shell { max-width:1180px; margin:auto; padding:28px 22px 56px; }
+    header { display:flex; align-items:center; justify-content:space-between; margin-bottom:56px; }
+    .brand { display:flex; gap:11px; align-items:center; font-weight:800; letter-spacing:-.04em; font-size:22px; }
+    .mark { width:35px; height:35px; display:grid; place-items:center; border-radius:11px 11px 11px 3px; color:var(--dark); background:var(--mint); font-size:18px; }
+    .badge { border:1px solid var(--line); padding:7px 11px; border-radius:999px; color:var(--muted); font-size:12px; }
+    .hero { display:grid; grid-template-columns:1.1fr .9fr; gap:60px; align-items:end; margin-bottom:28px; }
+    h1 { max-width:680px; margin:0 0 15px; font-size:clamp(42px,6vw,76px); line-height:.94; letter-spacing:-.075em; }
+    .lede { max-width:500px; color:var(--muted); font-size:17px; }
+    .signal { padding:22px; background:var(--dark); color:#eaf4ec; border-radius:20px; transform:rotate(2deg); box-shadow:10px 10px 0 var(--mint); }
+    .signal small { color:#a9c2b7; text-transform:uppercase; letter-spacing:.12em; }
+    .signal strong { display:block; margin-top:9px; font-size:28px; letter-spacing:-.05em; }
+    .panel { background:var(--card); border:1px solid var(--line); border-radius:24px; padding:24px; box-shadow:0 12px 30px #20332e0d; }
+    .url-row { display:flex; gap:10px; }
+    input, select { width:100%; border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:12px; padding:14px 15px; font:inherit; outline:none; }
+    input:focus, select:focus { border-color:var(--orange); box-shadow:0 0 0 3px #ff774d22; }
+    button { border:0; cursor:pointer; border-radius:12px; padding:13px 17px; font:700 14px inherit; white-space:nowrap; }
+    .primary { background:var(--orange); color:#fff; }
+    .soft { background:#e9f1e9; color:var(--dark); }
+    .status { min-height:22px; margin-top:10px; color:var(--muted); font-size:13px; }
+    .workspace { display:grid; grid-template-columns:1.3fr .7fr; gap:18px; margin-top:18px; }
+    .title-row { display:flex; justify-content:space-between; gap:15px; align-items:start; border-bottom:1px solid var(--line); padding-bottom:18px; }
+    h2 { margin:0; font-size:25px; letter-spacing:-.05em; }
+    .meta { color:var(--muted); margin-top:5px; }
+    .select-all { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:13px; }
+    .episodes { display:grid; grid-template-columns:repeat(5,1fr); gap:9px; margin-top:20px; }
+    .episode { display:flex; align-items:center; gap:8px; border:1px solid var(--line); border-radius:11px; padding:10px; background:#fff; }
+    .episode:has(input:checked) { border-color:var(--orange); background:#fff2ec; }
+    .episode input, .select-all input { width:auto; accent-color:var(--orange); }
+    .option { margin-top:22px; }
+    label.caption { display:block; margin-bottom:8px; color:var(--muted); font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.08em; }
+    .path { display:flex; align-items:center; gap:10px; padding:13px; border-radius:12px; background:#edf3ed; margin-top:10px; font-family:Consolas,monospace; font-size:12px; overflow:auto; }
+    .path b { color:var(--orange); }
+    .queue { margin-top:18px; }
+    .queue-line { display:flex; justify-content:space-between; align-items:center; gap:15px; padding:15px 0; border-bottom:1px solid var(--line); }
+    .queue-line:last-child { border-bottom:0; padding-bottom:0; }
+    .dot { display:inline-block; width:8px; height:8px; margin-right:8px; border-radius:50%; background:var(--mint); }
+    .count { color:var(--muted); font-size:13px; }
+    @media (max-width:760px) { .hero,.workspace { grid-template-columns:1fr; gap:28px; } header { margin-bottom:38px; } .url-row { flex-direction:column; } .episodes { grid-template-columns:repeat(3,1fr); } .signal { transform:none; } }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header><div class="brand"><span class="mark">↓</span> downpour</div><span class="badge">local downloader / mock</span></header>
+    <section class="hero">
+      <div><h1>Bring the whole story home.</h1><p class="lede">Paste a drama page, choose the episodes, and keep the video and subtitles together in one tidy folder.</p></div>
+      <div class="signal"><small>Ready when you are</small><strong>Video + subtitles, episode by episode.</strong></div>
+    </section>
+    <section class="panel">
+      <div class="url-row"><input id="url" value="https://kissasia.be/drama/guardians-of-the-dafeng/" aria-label="Drama URL"><button id="fetch" class="primary">Fetch episodes</button></div>
+      <div id="status" class="status">Paste an HTTPS drama URL to load its episode list.</div>
+    </section>
+    <section class="workspace">
+      <div class="panel">
+        <div class="title-row"><div><h2 id="drama">Guardians of the Dafeng</h2><div id="meta" class="meta">Chinese / Completed / 40 episodes</div></div><label class="select-all"><input id="all" type="checkbox" checked> Select all</label></div>
+        <div id="episodes" class="episodes"></div>
+        <div class="count" id="count"></div>
+      </div>
+      <aside class="panel">
+        <div class="option"><label class="caption" for="subtitle">Subtitle language</label><select id="subtitle"><option value="en">English</option><option value="id">Indonesian</option><option value="ms">Malay</option><option value="es">Spanish</option><option value="fr">French</option></select></div>
+        <div class="option"><label class="caption" for="folder">Download location</label><input id="folder" value="C:\\Downloads\\Dramas"><div class="path">will create <b id="path">C:\\Downloads\\Dramas\\Guardians of the Dafeng</b></div></div>
+        <div class="queue"><div class="queue-line"><span><i class="dot"></i><b id="queue-title">Ready to queue</b></span><span class="count" id="queue-count">40 episodes</span></div><button id="download" class="primary" style="width:100%;margin-top:16px">Queue selected episodes</button></div>
+      </aside>
+    </section>
+  </main>
+  <script>
+    const samples = {
+      blossom: { title:'Blossom in Darkness', meta:'Chinese / Ongoing / 5 episodes', total:5 },
+      guardians: { title:'Guardians of the Dafeng', meta:'Chinese / Completed / 40 episodes', total:40 }
+    };
+    const $ = id => document.getElementById(id);
+    function renderEpisodes(total) {
+      $('episodes').innerHTML = Array.from({length:total}, (_, i) => `<label class="episode"><input type="checkbox" checked value="${i+1}"> EP ${String(i+1).padStart(2,'0')}</label>`).join('');
+      $('all').checked = true; updateCount();
+    }
+    function updateCount() { const chosen = document.querySelectorAll('.episode input:checked').length; $('count').textContent = `${chosen} of ${document.querySelectorAll('.episode input').length} episodes selected`; $('queue-count').textContent = `${chosen} episode${chosen === 1 ? '' : 's'}`; }
+    function updatePath() { const title = $('drama').textContent; $('path').textContent = `${$('folder').value.replace(/[\\/]+$/,'')}\\${title}`; }
+    $('fetch').onclick = () => { try { const page = new URL($('url').value); if (page.protocol !== 'https:') throw new Error('HTTPS is required'); const sample = page.pathname.includes('blossom-in-darkness') ? samples.blossom : samples.guardians; $('drama').textContent = sample.title; $('meta').textContent = sample.meta; renderEpisodes(sample.total); updatePath(); $('status').textContent = `Loaded ${sample.total} episodes from ${page.origin}.`; } catch (error) { $('status').textContent = error.message; } };
+    $('all').onchange = e => { document.querySelectorAll('.episode input').forEach(input => input.checked = e.target.checked); updateCount(); };
+    $('episodes').onchange = () => { const boxes = [...document.querySelectorAll('.episode input')]; $('all').checked = boxes.every(input => input.checked); updateCount(); };
+    $('folder').oninput = updatePath;
+    $('download').onclick = () => { $('queue-title').textContent = 'Mock queue created'; $('status').textContent = 'Preview only: no files were downloaded.'; };
+    renderEpisodes(40);
+  </script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+downloader.exe
+downloader-gui.exe
+*.test
+*.out
