@@ -57,6 +57,7 @@ func runGUI() {
 	w.Resize(fyne.NewSize(980, 700))
 
 	client := downloader.Client{}
+	pause := downloader.NewPause()
 	var page downloader.DramaPage
 	var drama downloader.Drama
 	var episodes []downloader.Episode
@@ -64,6 +65,7 @@ func runGUI() {
 	var stateMu sync.Mutex
 	var queued []downloader.Episode
 	var cancelQueue context.CancelFunc
+	var paused bool
 
 	urlEntry := widget.NewEntry()
 	urlEntry.SetText(defaultDramaURL)
@@ -92,6 +94,21 @@ func runGUI() {
 	startQueue.Disable()
 	stopQueue := widget.NewButton("Stop", nil)
 	stopQueue.Disable()
+	pauseBtn := widget.NewButton("Pause", nil)
+	pauseBtn.Disable()
+	pauseBtn.OnTapped = func() {
+		if paused {
+			pause.Resume()
+			paused = false
+			pauseBtn.SetText("Pause")
+			status.SetText("Resumed")
+		} else {
+			pause.Pause()
+			paused = true
+			pauseBtn.SetText("Resume")
+			status.SetText("Paused")
+		}
+	}
 	var header *fyne.Container
 
 	refreshSelection := func() {
@@ -227,12 +244,25 @@ func runGUI() {
 		startQueue.Disable()
 		queue.Disable()
 		stopQueue.Enable()
+		pause.Resume()
+		paused = false
+		pauseBtn.SetText("Pause")
+		pauseBtn.Enable()
 		go func() {
 			client.Context = ctx
+			client.Pause = pause
 			defer func() {
 				client.Context = nil
+				client.Pause = nil
+				pause.Resume()
 				cancelQueue = nil
-				fyne.Do(func() { stopQueue.Disable(); queue.Enable() })
+				fyne.Do(func() {
+					stopQueue.Disable()
+					queue.Enable()
+					pauseBtn.Disable()
+					pauseBtn.SetText("Pause")
+					paused = false
+				})
 			}()
 			root := downloader.DramaFolder(output.Text, loadedDrama.Title)
 			for _, episode := range items {
@@ -284,7 +314,7 @@ func runGUI() {
 		widget.NewLabel("Subtitle language"), subtitle,
 		widget.NewLabel("Download folder"), folderControls,
 		widget.NewLabel("Connections per file"), connections,
-		layout.NewSpacer(), container.NewHBox(queue, startQueue, stopQueue),
+		layout.NewSpacer(), container.NewHBox(queue, startQueue, pauseBtn, stopQueue),
 	)
 	progress.Resize(fyne.NewSize(260, progress.MinSize().Height))
 	statusBar := container.NewBorder(nil, nil, status, progress, nil)

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type Client struct {
@@ -22,6 +23,51 @@ type Client struct {
 	Connections int
 	Progress    func(done, total int64)
 	Context     context.Context
+	Pause       *Pause
+}
+
+// Pause blocks active writes until Resume is called. Connections are kept open,
+// so very long pauses may let the server drop them.
+type Pause struct {
+	mu      sync.Mutex
+	blocked chan struct{}
+}
+
+func NewPause() *Pause { return &Pause{} }
+
+func (p *Pause) Pause() {
+	p.mu.Lock()
+	if p.blocked == nil {
+		p.blocked = make(chan struct{})
+	}
+	p.mu.Unlock()
+}
+
+func (p *Pause) Resume() {
+	p.mu.Lock()
+	if p.blocked != nil {
+		close(p.blocked)
+		p.blocked = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *Pause) wait(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	blocked := p.blocked
+	p.mu.Unlock()
+	if blocked == nil {
+		return nil
+	}
+	select {
+	case <-blocked:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type DramaPage struct {
@@ -158,7 +204,7 @@ func (c Client) DownloadEpisode(page DramaPage, episode Episode, subtitle, root 
 		return err
 	}
 	prefix := filepath.Join(root, fmt.Sprintf("S01E%02d", episode.Number))
-	if err := downloadFile(c.client(), resolved.Episode.VideoURL, prefix+".mp4", c.connections(), page.Referer, c.Progress, c.context()); err != nil {
+	if err := downloadFile(c.client(), resolved.Episode.VideoURL, prefix+".mp4", c.connections(), page.Referer, c.Progress, c.context(), c.Pause); err != nil {
 		return err
 	}
 	subtitleURL := resolved.Episode.MainSubURL
@@ -171,7 +217,7 @@ func (c Client) DownloadEpisode(page DramaPage, episode Episode, subtitle, root 
 	if subtitleURL == "" {
 		return nil
 	}
-	return downloadFile(c.client(), subtitleURL, prefix+"."+subtitle+".vtt", c.connections(), page.Referer, c.Progress, c.context())
+	return downloadFile(c.client(), subtitleURL, prefix+"."+subtitle+".vtt", c.connections(), page.Referer, c.Progress, c.context(), c.Pause)
 }
 
 func (c Client) connections() int {
@@ -181,9 +227,9 @@ func (c Client) connections() int {
 	return c.Connections
 }
 
-func downloadFile(client *http.Client, source, destination string, connections int, referer string, progress func(done, total int64), ctx context.Context) error {
+func downloadFile(client *http.Client, source, destination string, connections int, referer string, progress func(done, total int64), ctx context.Context, pause *Pause) error {
 	if connections < 2 {
-		return downloadSingle(client, source, destination, referer, progress, ctx)
+		return downloadSingle(client, source, destination, referer, progress, ctx, pause)
 	}
 	headRequest, err := newMediaRequest(http.MethodHead, source, referer, ctx)
 	if err != nil {
@@ -196,7 +242,7 @@ func downloadFile(client *http.Client, source, destination string, connections i
 	head.Body.Close()
 	size := head.ContentLength
 	if head.StatusCode < 200 || head.StatusCode >= 300 || size <= 0 || strings.ToLower(head.Header.Get("Accept-Ranges")) != "bytes" {
-		return downloadSingle(client, source, destination, referer, progress, ctx)
+		return downloadSingle(client, source, destination, referer, progress, ctx, pause)
 	}
 	file, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
@@ -211,7 +257,7 @@ func downloadFile(client *http.Client, source, destination string, connections i
 	}
 	chunk := (size + int64(connections) - 1) / int64(connections)
 	errs := make(chan error, connections)
-	state := &progressState{total: size, progress: progress}
+	state := &progressState{total: size, progress: progress, pause: pause, ctx: ctx}
 	var wait sync.WaitGroup
 	for start := int64(0); start < size; start += chunk {
 		end := start + chunk - 1
@@ -253,7 +299,7 @@ func downloadFile(client *http.Client, source, destination string, connections i
 	return nil
 }
 
-func downloadSingle(client *http.Client, source, destination, referer string, progress func(done, total int64), ctx context.Context) error {
+func downloadSingle(client *http.Client, source, destination, referer string, progress func(done, total int64), ctx context.Context, pause *Pause) error {
 	req, err := newMediaRequest(http.MethodGet, source, referer, ctx)
 	if err != nil {
 		return err
@@ -271,7 +317,8 @@ func downloadSingle(client *http.Client, source, destination, referer string, pr
 		return err
 	}
 	defer file.Close()
-	_, err = io.Copy(&progressWriter{writer: file, total: resp.ContentLength, progress: progress}, resp.Body)
+	state := &progressState{total: resp.ContentLength, progress: progress, pause: pause, ctx: ctx}
+	_, err = io.Copy(state.writer(file), resp.Body)
 	return err
 }
 
@@ -279,10 +326,28 @@ type progressState struct {
 	total    int64
 	done     int64
 	progress func(done, total int64)
+	pause    *Pause
+	ctx      context.Context
+	mu       sync.Mutex
+	last     time.Time
 }
 
 func (s *progressState) writer(writer io.Writer) io.Writer {
-	return &progressWriter{writer: writer, state: s}
+	return &progressWriter{writer: writer, state: s, pause: s.pause, ctx: s.ctx}
+}
+
+func (s *progressState) report(done int64) {
+	if s.progress == nil {
+		return
+	}
+	s.mu.Lock()
+	if done < s.total && time.Since(s.last) < 100*time.Millisecond {
+		s.mu.Unlock()
+		return
+	}
+	s.last = time.Now()
+	s.mu.Unlock()
+	s.progress(done, s.total)
 }
 
 type progressWriter struct {
@@ -290,18 +355,21 @@ type progressWriter struct {
 	state    *progressState
 	total    int64
 	progress func(done, total int64)
+	pause    *Pause
+	ctx      context.Context
 }
 
 func (w *progressWriter) Write(data []byte) (int, error) {
+	if err := w.pause.wait(w.ctx); err != nil {
+		return 0, err
+	}
 	n, err := w.writer.Write(data)
 	if n == 0 {
 		return n, err
 	}
 	if w.state != nil {
 		done := atomic.AddInt64(&w.state.done, int64(n))
-		if w.state.progress != nil {
-			w.state.progress(done, w.state.total)
-		}
+		w.state.report(done)
 	} else if w.progress != nil {
 		w.progress(int64(n), w.total)
 	}

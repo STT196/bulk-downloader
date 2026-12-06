@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseDramaURLUsesAnyHTTPSDomain(t *testing.T) {
@@ -35,7 +36,7 @@ func TestDownloadFileSendsBrowserContextHeaders(t *testing.T) {
 	defer server.Close()
 
 	destination := filepath.Join(t.TempDir(), "video.mp4")
-	if err := downloadFile(server.Client(), server.URL, destination, 1, "https://kissasia.be/drama/test", nil, context.Background()); err != nil {
+	if err := downloadFile(server.Client(), server.URL, destination, 1, "https://kissasia.be/drama/test", nil, context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -50,7 +51,7 @@ func TestDownloadFileReportsProgress(t *testing.T) {
 	destination := filepath.Join(t.TempDir(), "video.mp4")
 	if err := downloadFile(server.Client(), server.URL, destination, 1, "", func(done, size int64) {
 		last, total = done, size
-	}, context.Background()); err != nil {
+	}, context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if last != 5 || total != 5 {
@@ -80,6 +81,37 @@ func TestSelectEpisodesSupportsAllOrSpecificNumbers(t *testing.T) {
 func TestDramaFolderUsesDramaTitle(t *testing.T) {
 	if got := DramaFolder("C:\\Downloads\\Dramas", "Blossom: In Darkness"); got != "C:\\Downloads\\Dramas\\Blossom In Darkness" {
 		t.Fatalf("unexpected folder: %q", got)
+	}
+}
+
+func TestPauseBlocksUntilResume(t *testing.T) {
+	pause := NewPause()
+	pause.Pause()
+	done := make(chan error, 1)
+	go func() { done <- pause.wait(context.Background()) }()
+	select {
+	case <-done:
+		t.Fatal("wait returned while paused")
+	case <-time.After(50 * time.Millisecond):
+	}
+	pause.Resume()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wait did not return after resume")
+	}
+}
+
+func TestPauseWaitReturnsOnCancel(t *testing.T) {
+	pause := NewPause()
+	pause.Pause()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := pause.wait(ctx); err == nil {
+		t.Fatal("expected cancellation while paused")
 	}
 }
 
@@ -116,7 +148,7 @@ func TestDownloadFileUsesMultipleByteRanges(t *testing.T) {
 	defer server.Close()
 
 	destination := filepath.Join(t.TempDir(), "video.mp4")
-	if err := downloadFile(server.Client(), server.URL, destination, 4, "", nil, context.Background()); err != nil {
+	if err := downloadFile(server.Client(), server.URL, destination, 4, "", nil, context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(destination)
